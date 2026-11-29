@@ -16,6 +16,10 @@ GET  /mensajes?clave=<INBOX_KEY>  Simple inbox page (Spanish) listing
     inbound messages newest first. Requires INBOX_KEY; without it (or
     with a wrong key) the page answers 404. The link is the only
     protection, so keep it private.
+GET  /estado?clave=<INBOX_KEY>  Delivery-status page (Spanish) listing
+    sent/delivered/read/failed statuses for outgoing messages, newest
+    first, with Meta's error code when delivery failed. Same key as
+    /mensajes; 404 without it.
 POST /webhook  Meta event delivery. Verifies X-Hub-Signature-256
     (HMAC-SHA256 of the raw body, keyed by APP_SECRET) when APP_SECRET
     is set, returns 200 immediately, then appends the event to the log
@@ -71,14 +75,29 @@ MESSAGES_LOG = os.path.join(LOG_DIR, "messages.jsonl")
 _seen_ids = set()
 
 
+def _seen_key(obj):
+    """Dedupe key: messages by id; statuses by id + status. A message
+    goes sent -> delivered/read/failed, each a separate Meta event with
+    the same id, so keying statuses by id alone would discard every
+    status after the first one."""
+    mid = obj.get("message_id")
+    if not mid:
+        return None
+    if obj.get("kind") == "status":
+        return (mid, str(obj.get("status") or ""))
+    return (mid, "message")
+
+
 def _load_seen():
     try:
         with open(MESSAGES_LOG, encoding="utf-8") as fh:
             for line in fh:
                 try:
-                    _seen_ids.add(json.loads(line).get("message_id"))
+                    key = _seen_key(json.loads(line))
                 except (ValueError, AttributeError):
                     continue
+                if key:
+                    _seen_ids.add(key)
     except FileNotFoundError:
         pass
 
@@ -155,6 +174,24 @@ def _load_messages():
     return rows
 
 
+def _load_statuses():
+    """Read stored delivery statuses, newest first."""
+    rows = []
+    try:
+        with open(MESSAGES_LOG, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if obj.get("kind") == "status":
+                    rows.append(obj)
+    except FileNotFoundError:
+        pass
+    rows.reverse()
+    return rows
+
+
 def _fmt_time(iso_str):
     """Format an ISO UTC timestamp for display in New York time."""
     if not iso_str:
@@ -207,6 +244,57 @@ def _inbox_html(rows):
     )
 
 
+_STATUS_ES = {"sent": "Enviado", "delivered": "Entregado", "read": "Leído", "failed": "Fallido"}
+
+
+def _status_html(rows):
+    """Render the delivery-status page (Spanish)."""
+    cards = []
+    for row in rows:
+        status = str(row.get("status") or "?")
+        status_es = _STATUS_ES.get(status, status)
+        to = html.escape(str(row.get("to") or "—"))
+        when = html.escape(_fmt_time(row.get("received_at") or row.get("timestamp")))
+        mid = str(row.get("message_id") or "—")
+        mid_short = html.escape(mid[-12:] if len(mid) > 12 else mid)
+        errors = row.get("errors") or []
+        if errors:
+            err_lines = []
+            for e in errors:
+                if isinstance(e, dict):
+                    err_lines.append("Error %s: %s" % (e.get("code", "?"), e.get("title") or e.get("message") or ""))
+                else:
+                    err_lines.append(str(e))
+            err_html = "<div class='err'>%s</div>" % "<br>".join(html.escape(x) for x in err_lines)
+        else:
+            err_html = ""
+        cards.append(
+            "<div class='msg'><div class='meta'>Para: <b>%s</b> &middot; %s</div>"
+            "<div class='text'>Estado: <b>%s</b> (%s)</div>"
+            "<div class='meta'>ID: ...%s</div>%s</div>"
+            % (to, when, status_es, html.escape(status), mid_short, err_html)
+        )
+    if not cards:
+        cards_html = "<p>Todavía no hay estados de mensajes enviados.</p>"
+    else:
+        cards_html = "\n".join(cards)
+    return (
+        "<!DOCTYPE html><html lang='es'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<title>Estado de mensajes — Fast Family Protection</title>"
+        "<style>body{font-family:sans-serif;max-width:640px;margin:24px auto;padding:0 16px;color:#222}"
+        ".msg{border:1px solid #ddd;border-radius:8px;padding:12px;margin:12px 0}"
+        ".meta{color:#555;font-size:14px;margin-bottom:6px}"
+        ".text{white-space:pre-wrap;font-size:16px}"
+        ".err{color:#a00;font-size:14px;margin-top:6px}</style></head><body>"
+        "<h1>Estado de mensajes enviados</h1>"
+        "<p>%d registro(s) &middot; <a href=''>Actualizar</a></p>" % len(rows)
+        + cards_html +
+        "<hr><p><small>Esta página es privada: no compartas el enlace.</small></p>"
+        "</body></html>"
+    )
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -232,6 +320,12 @@ class Handler(BaseHTTPRequestHandler):
             if not INBOX_KEY or not hmac.compare_digest(key, INBOX_KEY):
                 return self._send(404, "Not found")
             return self._send(200, _inbox_html(_load_messages()), "text/html; charset=utf-8")
+        if parsed.path == "/estado":
+            q = parse_qs(parsed.query)
+            key = q.get("clave", [""])[0]
+            if not INBOX_KEY or not hmac.compare_digest(key, INBOX_KEY):
+                return self._send(404, "Not found")
+            return self._send(200, _status_html(_load_statuses()), "text/html; charset=utf-8")
         if parsed.path == "/webhook":
             q = parse_qs(parsed.query)
             mode = q.get("hub.mode", [""])[0]
@@ -258,11 +352,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = {"_unparsed": raw.decode("utf-8", "replace")}
         _append(EVENTS_LOG, payload)
         for event in _extract_events(payload):
-            mid = event.get("message_id")
-            if mid and mid in _seen_ids:
+            key = _seen_key(event)
+            if key and key in _seen_ids:
                 continue  # Meta delivers at-least-once; skip duplicates
-            if mid:
-                _seen_ids.add(mid)
+            if key:
+                _seen_ids.add(key)
             _append(MESSAGES_LOG, event)
 
 
