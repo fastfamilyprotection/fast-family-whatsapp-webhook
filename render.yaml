@@ -2,10 +2,12 @@ services:
   - type: web
     name: fast-family-whatsapp-webhook
     env: python
-    buildCommand: ""
+    buildCommand: "pip install -r requirements.txt"
     startCommand: python3 server.py
     envVars:
       - key: VERIFY_TOKEN
         sync: false
       - key: APP_SECRET
+        sync: false
+      - key: INBOX_KEY
         sync: false
