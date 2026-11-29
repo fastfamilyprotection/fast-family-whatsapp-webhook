@@ -15,7 +15,9 @@ GET  /healthz  Simple liveness check (200, "ok").
 GET  /mensajes?clave=<INBOX_KEY>  Simple inbox page (Spanish) listing
     inbound messages newest first. Requires INBOX_KEY; without it (or
     with a wrong key) the page answers 404. The link is the only
-    protection, so keep it private.
+    protection, so keep it private. Each message shows the sender's
+    name when known (see CONTACTS_JSON / profile name below) and the
+    number otherwise.
 GET  /estado?clave=<INBOX_KEY>  Delivery-status page (Spanish) listing
     sent/delivered/read/failed statuses for outgoing messages, newest
     first, with Meta's error code when delivery failed. Same key as
@@ -31,7 +33,11 @@ events.jsonl  One JSON object per line: every verified POST, as received.
 messages.jsonl  One JSON object per line per inbound message or status:
     {"kind": "message"|"status", "message_id": ..., "from": ...,
      "to": ..., "timestamp": ..., "text": ..., "status": ...,
-     "received_at": ...}
+     "received_at": ..., "name": ...}
+    "name" is the sender's WhatsApp profile name when Meta includes it
+    in the webhook (value.contacts[].profile.name); it may be missing.
+    The inbox page shows the CONTACTS_JSON name first, then the profile
+    name, then the number alone.
 Deduplication is by message id (in-memory set, seeded from messages.jsonl).
 
 Configuration (environment variables -- never commit real values)
@@ -45,6 +51,15 @@ INBOX_KEY     Secret for the /mensajes inbox page. Required for the page
               to work at all: without it the page answers 404. Set it as
               an env var / secret on the host; never put it in code or in
               the repo (the repo is public).
+CONTACTS_JSON Optional JSON object mapping phone numbers (digits, with
+              the leading 1, e.g. "17862562377") to display names, e.g.
+              {"17862562377": "Bibiana Rodriguez"}. The /mensajes page
+              shows the mapped name instead of just the number, and the
+              same mapping is used on /estado. Set it as an env var on
+              the host, never in code or in the repo (the repo is public
+              and the mapping contains clients' names and numbers).
+              When a number is not in the mapping, the page falls back
+              to the sender's WhatsApp profile name, then to the number.
 PORT          Listen port, default 8080. Meta requires the public URL
               to be HTTPS on port 443 with a publicly trusted certificate
               (the hosting service / reverse proxy terminates TLS).
@@ -67,6 +82,12 @@ from urllib.parse import parse_qs, urlparse
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "")
 APP_SECRET = os.environ.get("APP_SECRET", "")
 INBOX_KEY = os.environ.get("INBOX_KEY", "")
+try:
+    _CONTACTS = json.loads(os.environ.get("CONTACTS_JSON") or "{}")
+    if not isinstance(_CONTACTS, dict):
+        _CONTACTS = {}
+except ValueError:
+    _CONTACTS = {}
 PORT = int(os.environ.get("PORT", "8080"))
 LOG_DIR = os.environ.get("LOG_DIR", os.path.dirname(os.path.abspath(__file__)))
 EVENTS_LOG = os.path.join(LOG_DIR, "events.jsonl")
@@ -124,6 +145,13 @@ def _extract_events(payload):
         for change in entry.get("changes", []):
             value = change.get("value", {})
             metadata = value.get("metadata", {})
+            # WhatsApp profile names Meta sends with the message, if any.
+            profiles = {}
+            for c in value.get("contacts", []):
+                wa_id = c.get("wa_id")
+                pname = (c.get("profile") or {}).get("name")
+                if wa_id and pname:
+                    profiles[wa_id] = pname
             for msg in value.get("messages", []):
                 text = ""
                 if msg.get("type") == "text":
@@ -140,6 +168,7 @@ def _extract_events(payload):
                     "timestamp": msg.get("timestamp"),
                     "type": msg.get("type"),
                     "text": text,
+                    "name": profiles.get(msg.get("from")),
                     "received_at": now,
                 }
             for st in value.get("statuses", []):
@@ -208,11 +237,30 @@ def _fmt_time(iso_str):
         return dt.strftime("%d/%m/%Y %H:%M") + " UTC"
 
 
+def _display_name(number, profile_name=None):
+    """Best display name for a phone number: CONTACTS_JSON mapping
+    first, then the sender's WhatsApp profile name, else None (the
+    page then shows the number alone)."""
+    if number:
+        digits = "".join(ch for ch in str(number) if ch.isdigit())
+        for cand in (digits, digits[1:] if digits.startswith("1") else "1" + digits):
+            if cand in _CONTACTS:
+                return str(_CONTACTS[cand])
+    if profile_name:
+        return str(profile_name)
+    return None
+
+
 def _inbox_html(rows):
     """Render the inbox page (Spanish, no external dependencies)."""
     cards = []
     for row in rows:
-        sender = html.escape(str(row.get("from") or "—"))
+        number = str(row.get("from") or "—")
+        name = _display_name(number, row.get("name"))
+        if name:
+            sender = "%s (%s)" % (html.escape(name), html.escape(number))
+        else:
+            sender = html.escape(number)
         when = html.escape(_fmt_time(row.get("received_at") or row.get("timestamp")))
         text = (row.get("text") or "").strip()
         if text:
@@ -253,7 +301,9 @@ def _status_html(rows):
     for row in rows:
         status = str(row.get("status") or "?")
         status_es = _STATUS_ES.get(status, status)
-        to = html.escape(str(row.get("to") or "—"))
+        number = str(row.get("to") or "—")
+        name = _display_name(number)
+        to = "%s (%s)" % (html.escape(name), html.escape(number)) if name else html.escape(number)
         when = html.escape(_fmt_time(row.get("received_at") or row.get("timestamp")))
         mid = str(row.get("message_id") or "—")
         mid_short = html.escape(mid[-12:] if len(mid) > 12 else mid)
