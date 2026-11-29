@@ -12,6 +12,10 @@ GET  /webhook  Meta verification handshake:
     Returns the challenge as plain text with HTTP 200 when the mode is
     "subscribe" and the token matches VERIFY_TOKEN; otherwise 403.
 GET  /healthz  Simple liveness check (200, "ok").
+GET  /mensajes?clave=<INBOX_KEY>  Simple inbox page (Spanish) listing
+    inbound messages newest first. Requires INBOX_KEY; without it (or
+    with a wrong key) the page answers 404. The link is the only
+    protection, so keep it private.
 POST /webhook  Meta event delivery. Verifies X-Hub-Signature-256
     (HMAC-SHA256 of the raw body, keyed by APP_SECRET) when APP_SECRET
     is set, returns 200 immediately, then appends the event to the log
@@ -33,6 +37,10 @@ VERIFY_TOKEN  The verify token you invent and also type into Meta.
 APP_SECRET    Meta app secret (Gestor de Leads > Settings > Basic).
               Optional but strongly recommended: when set, POSTs with a
               missing/invalid X-Hub-Signature-256 are rejected with 403.
+INBOX_KEY     Secret for the /mensajes inbox page. Required for the page
+              to work at all: without it the page answers 404. Set it as
+              an env var / secret on the host; never put it in code or in
+              the repo (the repo is public).
 PORT          Listen port, default 8080. Meta requires the public URL
               to be HTTPS on port 443 with a publicly trusted certificate
               (the hosting service / reverse proxy terminates TLS).
@@ -44,6 +52,7 @@ Run locally (for testing only -- Meta cannot reach localhost):
 """
 import hashlib
 import hmac
+import html
 import json
 import os
 import sys
@@ -53,6 +62,7 @@ from urllib.parse import parse_qs, urlparse
 
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "")
 APP_SECRET = os.environ.get("APP_SECRET", "")
+INBOX_KEY = os.environ.get("INBOX_KEY", "")
 PORT = int(os.environ.get("PORT", "8080"))
 LOG_DIR = os.environ.get("LOG_DIR", os.path.dirname(os.path.abspath(__file__)))
 EVENTS_LOG = os.path.join(LOG_DIR, "events.jsonl")
@@ -127,6 +137,76 @@ def _extract_events(payload):
                 }
 
 
+def _load_messages():
+    """Read stored inbound messages, newest first."""
+    rows = []
+    try:
+        with open(MESSAGES_LOG, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if obj.get("kind") == "message":
+                    rows.append(obj)
+    except FileNotFoundError:
+        pass
+    rows.reverse()
+    return rows
+
+
+def _fmt_time(iso_str):
+    """Format an ISO UTC timestamp for display in New York time."""
+    if not iso_str:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+    except ValueError:
+        return str(iso_str)
+    try:
+        from zoneinfo import ZoneInfo
+        local = dt.astimezone(ZoneInfo("America/New_York"))
+        return local.strftime("%d/%m/%Y %I:%M %p") + " (hora NY)"
+    except Exception:
+        return dt.strftime("%d/%m/%Y %H:%M") + " UTC"
+
+
+def _inbox_html(rows):
+    """Render the inbox page (Spanish, no external dependencies)."""
+    cards = []
+    for row in rows:
+        sender = html.escape(str(row.get("from") or "—"))
+        when = html.escape(_fmt_time(row.get("received_at") or row.get("timestamp")))
+        text = (row.get("text") or "").strip()
+        if text:
+            body = html.escape(text)
+        else:
+            body = "<i>(mensaje sin texto: %s)</i>" % html.escape(str(row.get("type") or "?"))
+        cards.append(
+            "<div class='msg'><div class='meta'>De: <b>%s</b> &middot; %s</div>"
+            "<div class='text'>%s</div></div>" % (sender, when, body)
+        )
+    if not cards:
+        cards_html = "<p>Todavía no hay mensajes nuevos desde que se activó esta página.</p>"
+    else:
+        cards_html = "\n".join(cards)
+    return (
+        "<!DOCTYPE html><html lang='es'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<title>Mensajes de WhatsApp — Fast Family Protection</title>"
+        "<style>body{font-family:sans-serif;max-width:640px;margin:24px auto;padding:0 16px;color:#222}"
+        ".msg{border:1px solid #ddd;border-radius:8px;padding:12px;margin:12px 0}"
+        ".meta{color:#555;font-size:14px;margin-bottom:6px}"
+        ".text{white-space:pre-wrap;font-size:16px}</style></head><body>"
+        "<h1>Mensajes de WhatsApp</h1>"
+        "<p>%d mensaje(s) &middot; <a href=''>Actualizar</a></p>" % len(rows)
+        + cards_html +
+        "<hr><p><small>Para contestar, dime a quién y qué decir y lo envío yo. "
+        "Esta página es privada: no compartas el enlace.</small></p>"
+        "</body></html>"
+    )
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -146,6 +226,12 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/healthz":
             return self._send(200, "ok")
+        if parsed.path == "/mensajes":
+            q = parse_qs(parsed.query)
+            key = q.get("clave", [""])[0]
+            if not INBOX_KEY or not hmac.compare_digest(key, INBOX_KEY):
+                return self._send(404, "Not found")
+            return self._send(200, _inbox_html(_load_messages()), "text/html; charset=utf-8")
         if parsed.path == "/webhook":
             q = parse_qs(parsed.query)
             mode = q.get("hub.mode", [""])[0]
